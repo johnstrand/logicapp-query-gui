@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build solution
+        run: dotnet build LogicAppQueryGui.slnx -c Release
+
+      - name: Run unit tests with coverage
+        run: |
+          dotnet test LogicAppQueryGui.slnx -c Release --no-build --verbosity normal `
+            --collect:"XPlat Code Coverage" `
+            --results-directory TestResults `
+            --logger "trx;LogFileName=test-results.trx"
+
+      - name: Report code coverage
+        run: |
+          $xmlPath = Get-ChildItem -Path "TestResults" -Filter "coverage.cobertura.xml" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $xmlPath) {
+            Write-Host "No coverage.cobertura.xml generated; skipping coverage summary."
+            exit 0
+          }
+
+          [xml]$cov = Get-Content -LiteralPath $xmlPath
+          $overallLine = [math]::Round([double]$cov.coverage.'line-rate' * 100, 1)
+          $overallBranch = [math]::Round([double]$cov.coverage.'branch-rate' * 100, 1)
+
+          $summary = @(
+            "## Logic App Query Test & Coverage Report",
+            "",
+            "**Overall**: $overallLine% lines, $overallBranch% branches",
+            "",
+            "| Assembly | Line Coverage | Branch Coverage |",
+            "|---|---:|---:|"
+          )
+
+          foreach ($pkg in $cov.coverage.packages.package) {
+            $lr = [math]::Round([double]$pkg.'line-rate' * 100, 1)
+            $br = [math]::Round([double]$pkg.'branch-rate' * 100, 1)
+            $summary += "| $($pkg.name) | $lr% | $br% |"
+            Write-Host "$($pkg.name): Line=$lr% Branch=$br%"
+          }
+
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload test results and coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/

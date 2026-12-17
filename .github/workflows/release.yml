@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: 'Optional explicit version (e.g. 2.0.0). Leave blank to auto-increment by 0.1.0.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository (full history for tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: version
+        run: |
+          $override = "${{ inputs.version_override }}".Trim()
+          $headTag = git tag --points-at HEAD "v*" | Select-Object -First 1
+          if ([string]::IsNullOrWhiteSpace($override) -and -not [string]::IsNullOrWhiteSpace($headTag)) {
+            Write-Host "HEAD already tagged as $headTag; skipping duplicate release."
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          $version = (& ./scripts/Get-NextVersion.ps1 -VersionOverride $override).Trim()
+          $tag = "v$version"
+          $shortSha = (git rev-parse --short HEAD).Trim()
+
+          Write-Host "Computed release version: $version ($tag @ $shortSha)"
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup .NET 10 SDK
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run tests
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $sha = "${{ steps.version.outputs.short_sha }}"
+          dotnet test LogicAppQueryGui.slnx -c Release --verbosity normal `
+            -p:Version=$v `
+            -p:AssemblyVersion=$v.0 `
+            -p:FileVersion=$v.0 `
+            -p:InformationalVersion="$v+$sha"
+
+      - name: Publish win-x64 archives
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $tag = "${{ steps.version.outputs.tag }}"
+          $sha = "${{ steps.version.outputs.short_sha }}"
+
+          New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
+
+          foreach ($mode in @(
+            @{ Name = "framework-dependent"; SelfContained = "false"; Suffix = "win-x64" },
+            @{ Name = "self-contained";      SelfContained = "true";  Suffix = "win-x64-self-contained" }
+          )) {
+            $outDir = Join-Path "publish" $mode.Name
+            dotnet publish "src\LogicAppQueryGui\LogicAppQueryGui.csproj" `
+              -c Release `
+              -r win-x64 `
+              --self-contained $mode.SelfContained `
+              -o $outDir `
+              -p:Version=$v `
+              -p:AssemblyVersion=$v.0 `
+              -p:FileVersion=$v.0 `
+              -p:InformationalVersion="$v+$sha"
+
+            $zipPath = Join-Path "artifacts" "LogicAppQueryGui-$tag-$($mode.Suffix).zip"
+            Compress-Archive -Path (Join-Path $outDir "*") -DestinationPath $zipPath -Force
+          }
+
+          $checksumFile = Join-Path "artifacts" "SHA256SUMS.txt"
+          Get-ChildItem -Path "artifacts\*.zip" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath $checksumFile -Encoding utf8
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          gh release create $tag artifacts/*.zip artifacts/SHA256SUMS.txt `
+            --title "Logic App Query $tag" `
+            --generate-notes `
+            --target $env:GITHUB_SHA

@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <VersionPrefix>0.9.0</VersionPrefix>
+    <Product>Logic App Query</Product>
+    <Company>JohnStrand</Company>
+    <Authors>JohnStrand</Authors>
+    <RepositoryUrl>https://github.com/johnstrand/logicapp-query-gui</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+</Project>
